@@ -16,25 +16,41 @@ final class DownloadSampleModel: ObservableObject {
     @Published var urlText = "https://www.apple.com/robots.txt"
     @Published var records: [DownloadRecord] = []
     @Published var message = ""
-    let downloader: FastDownloader
+    private var downloader: FastDownloader?
 
     init() {
         let directory = FileManager.default
             .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("FastDownload", isDirectory: true)
-        downloader = try! FastDownloader(namespace: "sample", directory: directory)
-        downloader.addUpdateHandler { [weak self] _ in
-            Task { await self?.reload() }
+        Task { await prepare(directory) }
+    }
+
+    private func prepare(_ directory: URL) async {
+        do {
+            let created = try await FastDownloader.create(DownloaderConfig(namespace: "sample", root: directory))
+            downloader = created
+            created.addSnapshotListener { [weak self] records in
+                Task { @MainActor in
+                    self?.records = records
+                }
+            }
+            await reload()
+        } catch {
+            message = "下载器没有准备好"
         }
-        Task { await reload() }
     }
 
     func reload() async {
-        records = await downloader.records()
+        guard let downloader else { return }
+        records = await downloader.query.query()
     }
 
     func start() async {
         message = ""
+        guard let downloader else {
+            message = "正在准备"
+            return
+        }
         guard let url = URL(string: urlText.trimmingCharacters(in: .whitespacesAndNewlines)) else {
             message = "地址无法解析"
             return
@@ -42,7 +58,7 @@ final class DownloadSampleModel: ObservableObject {
         let name = url.lastPathComponent.isEmpty ? "download.bin" : url.lastPathComponent
         do {
             let request = try DownloadRequest(url: url, relativePath: "downloads/\(name)")
-            _ = try await downloader.enqueue(request)
+            _ = try await downloader.tasks.enqueue(request)
             await reload()
         } catch {
             message = "不能开始下载"
@@ -109,7 +125,7 @@ struct DownloadSampleView: View {
 
     private func recordRow(_ record: DownloadRecord) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(record.relativePath)
+            Text(record.request.destination.relativePath)
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(Ink.text)
             Text("\(statusText(record.status))  \(byteText(record))")
@@ -141,8 +157,8 @@ struct DownloadSampleView: View {
     }
 
     private func fraction(_ record: DownloadRecord) -> CGFloat {
-        guard let total = record.totalBytes, total > 0 else { return 0 }
-        return CGFloat(record.receivedBytes) / CGFloat(total)
+        guard record.totalBytes > 0 else { return 0 }
+        return CGFloat(record.downloadedBytes) / CGFloat(record.totalBytes)
     }
 
     private func statusText(_ status: Status) -> String {
@@ -161,9 +177,9 @@ struct DownloadSampleView: View {
     }
 
     private func byteText(_ record: DownloadRecord) -> String {
-        if let total = record.totalBytes {
-            return "\(record.receivedBytes)/\(total) 字节"
+        if record.totalBytes >= 0 {
+            return "\(record.downloadedBytes)/\(record.totalBytes) 字节"
         }
-        return "\(record.receivedBytes) 字节"
+        return "\(record.downloadedBytes) 字节"
     }
 }
